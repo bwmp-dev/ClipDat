@@ -1,0 +1,2 @@
+// Resource 1 is the application icon; gpui also loads it for the window.
+1 ICON "../../assets/clipdat.ico"

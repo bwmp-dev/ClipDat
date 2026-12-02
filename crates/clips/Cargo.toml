@@ -1,0 +1,38 @@
+[package]
+name = "clipdat-clips"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clipdat"
+path = "src/main.rs"
+
+[dependencies]
+protocol.workspace = true
+anyhow.workspace = true
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = "0.12"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
+gpui-kit-assets = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+media.workspace = true
+# Same version gpui uses, so frames can be handed to it as images without extra code.
+image = { version = "0.25", default-features = false }
+
+[dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+]
+
+[build-dependencies]
+embed-resource = "3"
