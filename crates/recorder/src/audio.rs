@@ -172,8 +172,8 @@ enum SourceKind {
 impl SourceKind {
     fn track_name(self) -> &'static str {
         match self {
-            SourceKind::System => "Desktop audio",
-            SourceKind::Mic => "Microphone",
+            SourceKind::System => protocol::DESKTOP_AUDIO_TRACK,
+            SourceKind::Mic => protocol::MIC_TRACK,
         }
     }
 }

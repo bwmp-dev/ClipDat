@@ -140,6 +140,9 @@ pub const OUTPUT_HEIGHT: RangeInclusive<u32> = 240..=4320;
 pub const MIC_VOLUME: RangeInclusive<f32> = 0.0..=2.0;
 pub const MAX_VOICE_PHRASE_CHARS: usize = 60;
 pub const CLEANUP_MAX_GB: RangeInclusive<u32> = 1..=100_000;
+/// Names of the tracks holding one audio source alone; the clip manager mutes sources by them.
+pub const DESKTOP_AUDIO_TRACK: &str = "Desktop audio";
+pub const MIC_TRACK: &str = "Microphone";
 pub const CLEANUP_MAX_DAYS: RangeInclusive<u32> = 1..=3650;
 
 impl Config {
@@ -371,6 +374,15 @@ pub fn save_favorites(dir: &Path, favorites: &HashSet<String>) -> io::Result<()>
     let text = serde_json::to_string_pretty(&FavoritesFile { favorites: names })
         .map_err(io::Error::other)?;
     fs::write(dir.join(FAVORITES_FILE), text)
+}
+
+const MUTED_AUDIO_DIR: &str = ".clipdat-muted";
+
+/// Where a clip's original audio tracks are kept while some are muted (removed from the clip
+/// file), so they can be put back. It travels with the clip on renames and deletes.
+pub fn muted_audio_path(clip: &Path) -> PathBuf {
+    clip.with_file_name(MUTED_AUDIO_DIR)
+        .join(clip.file_name().unwrap_or_default())
 }
 
 fn default_clips_dir() -> PathBuf {

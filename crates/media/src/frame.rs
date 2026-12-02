@@ -237,6 +237,14 @@ pub(crate) fn media_foundation() -> Result<()> {
         .map_err(|e| anyhow!("starting Media Foundation: {e}"))
 }
 
+/// Media Foundation's stream number for the MP4 track at position `track` in the file, or `None`
+/// if there's no such stream. Its MPEG-4 source lists tracks in reverse file order (checked on
+/// Windows 11 with clips laid out four different ways), and ignores which audio track the file
+/// marks as default: its stream 0 is the file's last track.
+pub(crate) fn mp4_stream(stream_count: u32, track: u32) -> Option<u32> {
+    stream_count.checked_sub(track + 1)
+}
+
 /// Initialises COM for the current thread if the caller hasn't already.
 pub(crate) struct ComScope {
     owned: bool,

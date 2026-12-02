@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, Focusable, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString, Styled, StyledImage,
-    Subscription, Task, Window, actions, div, img, prelude::FluentBuilder as _, px, relative,
+    AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    Styled, StyledImage, Subscription, Task, Window, actions, div, img,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
@@ -56,6 +57,10 @@ pub struct ClipDetails {
     exporting: Option<u64>,
     /// In-app playback, started the first time Play is pressed.
     playback: Option<Playback>,
+    /// Original audio track names while some are muted (left out of the file itself).
+    saved_audio: Option<Vec<String>>,
+    /// The file is being rewritten with different audio.
+    muting: bool,
     rename: Option<Entity<InputState>>,
     rename_error: Option<SharedString>,
     favorite: bool,
@@ -72,12 +77,16 @@ impl ClipDetails {
     pub fn new(clip: Clip, cx: &mut Context<Self>) -> Self {
         let path = clip.path.clone();
         cx.spawn(async move |this, cx| {
-            let info = cx
-                .background_spawn(
-                    async move { media::trim::probe(&path).map_err(|e| format!("{e:#}")) },
-                )
+            let (info, saved) = cx
+                .background_spawn(async move {
+                    let info = media::trim::probe(&path).map_err(|e| format!("{e:#}"));
+                    (info, saved_audio_names(&path))
+                })
                 .await;
-            this.update(cx, |this, cx| this.set_info(info, cx))
+            this.update(cx, |this, cx| {
+                this.saved_audio = saved;
+                this.set_info(info, cx)
+            })
         })
         .detach();
         let mut details = Self {
@@ -95,6 +104,8 @@ impl ClipDetails {
             trimming: false,
             exporting: None,
             playback: None,
+            saved_audio: None,
+            muting: false,
             rename: None,
             rename_error: None,
             favorite: false,
@@ -122,6 +133,67 @@ impl ClipDetails {
             Some(Ok(info)) => info.duration,
             _ => 0.0,
         }
+    }
+
+    fn audio_indices(&self) -> Vec<u32> {
+        match &self.info {
+            Some(Ok(info)) => info.audio_indices.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        match &self.info {
+            Some(Ok(info)) => Some(Sources::of(&info.audio_tracks, self.saved_audio.as_deref())),
+            _ => None,
+        }
+    }
+
+    /// Takes the game's (or else the mic's) track out of the clip file, or puts it back.
+    fn toggle_mute(&mut self, game: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sources) = self.sources() else {
+            return;
+        };
+        if self.muting {
+            return;
+        }
+        let keep = sources.keep_after_toggle(game);
+        // The player holds the file open, and the file is about to be replaced.
+        self.playback = None;
+        self.muting = true;
+        cx.notify();
+        let path = self.clip.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let originals = protocol::muted_audio_path(&path);
+                    media::trim::set_audio(&path, &originals, keep.as_deref())?;
+                    let info = media::trim::probe(&path)?;
+                    let size = std::fs::metadata(&path)?.len();
+                    anyhow::Ok((info, saved_audio_names(&path), size))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.muting = false;
+                match result {
+                    Ok((info, saved, size)) => {
+                        if let Some(Ok(current)) = &mut this.info {
+                            current.audio_tracks = info.audio_tracks;
+                            current.audio_indices = info.audio_indices;
+                        }
+                        this.saved_audio = saved;
+                        this.clip.size = size;
+                        cx.emit(DetailsEvent::LibraryChanged(Some(this.clip.path.clone())));
+                    }
+                    Err(e) => window.push_notification(
+                        Notification::error(format!("Couldn't change the clip's audio: {e:#}")),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     fn ensure_trim_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +424,8 @@ impl ClipDetails {
         let (start, end) = self.range;
         let source = self.clip.path.clone();
         let destination = clips::sibling_path(&source, &format!("{megabytes}MB"));
+        // The first audio track has everything left in the file, mixed.
+        let audio = self.audio_indices().first().copied();
         self.exporting = Some(megabytes);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -363,6 +437,7 @@ impl ClipDetails {
                         start,
                         end,
                         megabytes * 1_000_000,
+                        audio,
                         |_| {},
                     )
                     .map(|bytes| (destination, bytes))
@@ -400,7 +475,13 @@ impl ClipDetails {
     /// Plays or pauses the clip in the panel, with sound.
     pub fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.playback.is_none() {
-            match Playback::start(self.clip.path.clone(), self.duration(), window, cx) {
+            match Playback::start(
+                self.clip.path.clone(),
+                self.duration(),
+                self.audio_indices(),
+                window,
+                cx,
+            ) {
                 Ok(playback) => self.playback = Some(playback),
                 Err(e) => {
                     window.push_notification(
@@ -614,6 +695,85 @@ impl ClipDetails {
                         Slider::new(&playback.seek).accessibility_label("Playback position")
                     })),
             )
+    }
+
+    /// Mute buttons for the game and the mic, when the clip has them on their own tracks.
+    fn render_audio(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sources = self.sources()?;
+        let muted_foreground = cx.theme().muted_foreground;
+        if sources.game.is_none() && sources.mic.is_none() {
+            if self.audio_indices().is_empty() {
+                return None;
+            }
+            return Some(
+                div()
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(
+                        "Game and mic share one track in this clip. Turn on Settings → Audio → \
+                         Separate tracks to mute them one at a time in new clips.",
+                    )
+                    .into_any_element(),
+            );
+        }
+        let toggle = |game: bool, cx: &mut Context<Self>| {
+            let (id, label, state, icon, muted_icon) = if game {
+                (
+                    "mute-game",
+                    "Game",
+                    sources.game,
+                    IconName::Volume2,
+                    IconName::VolumeX,
+                )
+            } else {
+                (
+                    "mute-mic",
+                    "Mic",
+                    sources.mic,
+                    IconName::Mic,
+                    IconName::MicOff,
+                )
+            };
+            let muted = state == Some(false);
+            let what = if game { "game audio" } else { "your mic" };
+            let (tooltip, accessible) = if muted {
+                (
+                    format!("Put {what} back into this file"),
+                    format!("Unmute {what}"),
+                )
+            } else {
+                (
+                    format!("Remove {what} from this file. You can put it back later."),
+                    format!("Mute {what}"),
+                )
+            };
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(if muted { muted_icon } else { icon })
+                .label(label)
+                .selected(muted)
+                .disabled(self.muting)
+                .tooltip(tooltip)
+                .accessibility_label(accessible)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_mute(game, window, cx)),
+                )
+        };
+        Some(
+            h_flex()
+                .gap_1()
+                .child(div().flex_1().text_xs().text_color(muted_foreground).child(
+                    if self.muting {
+                        "Saving the clip…"
+                    } else {
+                        "Audio in this file"
+                    },
+                ))
+                .when(sources.game.is_some(), |this| this.child(toggle(true, cx)))
+                .when(sources.mic.is_some(), |this| this.child(toggle(false, cx)))
+                .into_any_element(),
+        )
     }
 
     fn render_preview(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -981,11 +1141,12 @@ impl Playback {
     fn start(
         path: PathBuf,
         duration: f64,
+        audio_tracks: Vec<u32>,
         window: &mut Window,
         cx: &mut Context<ClipDetails>,
     ) -> anyhow::Result<Self> {
         let (sender, mut receiver) = std::sync::mpsc::sync_channel::<PlayerEvent>(4);
-        let player = Player::open(path, PREVIEW_WIDTH, sender)?;
+        let player = Player::open(path, PREVIEW_WIDTH, audio_tracks, sender)?;
         let seek = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -1038,6 +1199,62 @@ impl Playback {
             _events: events,
         })
     }
+}
+
+/// Whether the game and the mic are in the clip file; `None` for one without a track of its own.
+#[derive(Debug, PartialEq)]
+struct Sources {
+    game: Option<bool>,
+    mic: Option<bool>,
+}
+
+impl Sources {
+    /// `saved` names the original audio tracks while some are left out of the file.
+    fn of(current: &[String], saved: Option<&[String]>) -> Self {
+        let available = saved.unwrap_or(current);
+        let state = |name: &str| {
+            available
+                .iter()
+                .any(|track| track == name)
+                .then(|| current.iter().any(|track| track == name))
+        };
+        Self {
+            game: state(protocol::DESKTOP_AUDIO_TRACK),
+            mic: state(protocol::MIC_TRACK),
+        }
+    }
+
+    /// The tracks to keep after toggling the game (or else the mic), or `None` to put every
+    /// original track back.
+    fn keep_after_toggle(&self, game: bool) -> Option<Vec<&'static str>> {
+        let (mut game_in, mut mic_in) = (self.game, self.mic);
+        let flipped = if game { &mut game_in } else { &mut mic_in };
+        if let Some(present) = flipped {
+            *present = !*present;
+        }
+        if game_in != Some(false) && mic_in != Some(false) {
+            return None;
+        }
+        Some(
+            [
+                (game_in == Some(true)).then_some(protocol::DESKTOP_AUDIO_TRACK),
+                (mic_in == Some(true)).then_some(protocol::MIC_TRACK),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+/// Names of the clip's original audio tracks while some are muted, read from where they're saved.
+/// Saved audio that can't be read shows as nothing muted.
+fn saved_audio_names(clip: &Path) -> Option<Vec<String>> {
+    let originals = protocol::muted_audio_path(clip);
+    if !originals.exists() {
+        return None;
+    }
+    media::trim::audio_track_names(&originals).ok()
 }
 
 /// The shortest range a trimmed copy can have, in seconds.
@@ -1103,6 +1320,7 @@ impl Render for ClipDetails {
             });
         }
         let controls = self.render_player_controls(cx).into_any_element();
+        let audio_toggles = self.render_audio(cx);
         let title = self.render_title(cx).into_any_element();
         let actions = self.render_actions(cx).into_any_element();
         let trim = self.render_trim(cx).into_any_element();
@@ -1151,7 +1369,8 @@ impl Render for ClipDetails {
                 v_flex()
                     .gap_1()
                     .child(self.render_preview(cx))
-                    .child(controls),
+                    .child(controls)
+                    .children(audio_toggles),
             )
             .child(
                 v_flex()
@@ -1208,6 +1427,47 @@ fn codec_name(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn muting_removes_tracks_and_unmuting_restores_all() {
+        let all = names(&["Desktop + mic", "Desktop audio", "Microphone"]);
+        let full = Sources::of(&all, None);
+        assert_eq!(full.game, Some(true));
+        assert_eq!(full.keep_after_toggle(false), Some(vec!["Desktop audio"]));
+        assert_eq!(full.keep_after_toggle(true), Some(vec!["Microphone"]));
+
+        let mic_muted = Sources::of(&names(&["Desktop audio"]), Some(&all));
+        assert_eq!(
+            mic_muted,
+            Sources {
+                game: Some(true),
+                mic: Some(false)
+            }
+        );
+        assert_eq!(mic_muted.keep_after_toggle(false), None);
+        assert_eq!(mic_muted.keep_after_toggle(true), Some(vec![]));
+    }
+
+    #[test]
+    fn mixed_or_single_tracks_offer_only_what_exists() {
+        let mixed = Sources::of(&names(&["Desktop + mic"]), None);
+        assert_eq!(
+            mixed,
+            Sources {
+                game: None,
+                mic: None
+            }
+        );
+        let desktop_only = Sources::of(&names(&["Desktop audio"]), None);
+        assert_eq!(desktop_only.mic, None);
+        assert_eq!(desktop_only.keep_after_toggle(true), Some(vec![]));
+        let silenced = Sources::of(&[], Some(&names(&["Desktop audio"])));
+        assert_eq!(silenced.keep_after_toggle(true), None);
+    }
 
     #[test]
     fn filmstrip_frames_snap_back_to_keyframes() {

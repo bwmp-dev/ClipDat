@@ -10,8 +10,8 @@ use anyhow::{Context, Result, anyhow};
 use windows::Win32::Foundation::{HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Speech::{
     ISpMMSysAudio, ISpObjectToken, ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpRecognizer,
-    SPEI_RECOGNITION, SPET_LPARAM_IS_OBJECT, SPEVENT, SPRAF_Active, SPRAF_TopLevel, SPRS_ACTIVE,
-    SPSTATEHANDLE, SPWT_LEXICAL, SpInprocRecognizer, SpMMAudioIn, SpObjectToken,
+    SPEI_RECOGNITION, SPET_LPARAM_IS_OBJECT, SPEVENT, SPLO_STATIC, SPRAF_Active, SPRAF_TopLevel,
+    SPRS_ACTIVE, SPSTATEHANDLE, SPWT_LEXICAL, SpInprocRecognizer, SpMMAudioIn, SpObjectToken,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -44,6 +44,10 @@ const LOW_CONFIDENCE: i8 = -1;
 /// Registry prefix of SAPI's per-device audio input tokens; the endpoint ID completes the name.
 const AUDIO_INPUT_TOKENS: &str =
     r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn\";
+const PHRASE_GRAMMAR: u64 = 1;
+/// Free dictation runs beside the phrases so ordinary speech has somewhere to go; with only the
+/// phrase grammar, the engine forces whatever it hears onto the closest phrase.
+const DICTATION_GRAMMAR: u64 = 2;
 
 /// Listens on a recording device until dropped.
 pub struct VoiceTrigger {
@@ -101,8 +105,18 @@ impl Drop for VoiceTrigger {
     }
 }
 
+/// Dictation punctuates what it hears ("Clip that."), so punctuation is dropped before matching.
 fn normalize(text: &str) -> String {
-    text.split_whitespace()
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -147,8 +161,9 @@ fn listen(
 }
 
 struct Session {
-    // Field order matters: the grammar and context must be released before the recognizer.
+    // Field order matters: the grammars and context must be released before the recognizer.
     _grammar: ISpRecoGrammar,
+    _dictation: ISpRecoGrammar,
     context: ISpRecoContext,
     _recognizer: ISpRecognizer,
     event: HANDLE,
@@ -197,7 +212,9 @@ impl Session {
                 .context("subscribing to speech events")?;
             let event = context.GetNotifyEventHandle();
 
-            let grammar = context.CreateGrammar(1).context("creating the grammar")?;
+            let grammar = context
+                .CreateGrammar(PHRASE_GRAMMAR)
+                .context("creating the grammar")?;
             let mut rule = SPSTATEHANDLE::default();
             grammar
                 .GetRule(
@@ -226,8 +243,19 @@ impl Session {
             grammar
                 .SetRuleState(PCWSTR::null(), std::ptr::null_mut(), SPRS_ACTIVE)
                 .context("activating the phrases")?;
+
+            let dictation = context
+                .CreateGrammar(DICTATION_GRAMMAR)
+                .context("creating the dictation grammar")?;
+            dictation
+                .LoadDictation(PCWSTR::null(), SPLO_STATIC)
+                .context("loading dictation")?;
+            dictation
+                .SetDictationState(SPRS_ACTIVE)
+                .context("activating dictation")?;
             Ok(Self {
                 _grammar: grammar,
+                _dictation: dictation,
                 context,
                 _recognizer: recognizer,
                 event,
@@ -286,16 +314,25 @@ impl Session {
         main_thread: u32,
         heard: &Mutex<Option<HeardPhrase>>,
     ) -> Result<()> {
-        let (text, confidence) = unsafe {
+        let (text, confidence, grammar) = unsafe {
             let mut text = PWSTR::null();
             result.GetText(WHOLE_PHRASE, WHOLE_PHRASE, true, &mut text, None)?;
             let recognized = text.to_string().unwrap_or_default();
             CoTaskMemFree(Some(text.0 as _));
             let phrase = result.GetPhrase()?;
             let confidence = (*phrase).Base.Rule.Confidence;
+            let grammar = (*phrase).Base.ullGrammarID;
             CoTaskMemFree(Some(phrase as _));
-            (normalize(&recognized), confidence)
+            (normalize(&recognized), confidence, grammar)
         };
+        let seconds = phrases
+            .iter()
+            .find(|(phrase, _)| *phrase == text)
+            .map(|(_, seconds)| *seconds);
+        // Dictation that isn't one of the phrases is ordinary speech; it isn't logged either.
+        if grammar != PHRASE_GRAMMAR && seconds.is_none() {
+            return Ok(());
+        }
         let accepted = confidence > LOW_CONFIDENCE;
         let now = local_time();
         *heard.lock().unwrap() = Some(HeardPhrase {
@@ -313,15 +350,11 @@ impl Session {
             if accepted { "" } else { ", ignored" }
         ));
         if accepted {
-            let seconds = phrases
-                .iter()
-                .find(|(phrase, _)| *phrase == text)
-                .map_or(0, |(_, seconds)| *seconds);
             unsafe {
                 PostThreadMessageW(
                     main_thread,
                     WM_VOICE_CLIP,
-                    WPARAM(seconds as usize),
+                    WPARAM(seconds.unwrap_or(0) as usize),
                     LPARAM(0),
                 )
             }?;
@@ -343,7 +376,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phrases_are_matched_ignoring_case_and_spacing() {
+    fn phrases_are_matched_ignoring_case_spacing_and_punctuation() {
         assert_eq!(normalize("  Clip   THAT "), "clip that");
+        assert_eq!(normalize("Meta, clip that."), "meta clip that");
+        assert_eq!(normalize("don't-clip"), "don't clip");
     }
 }

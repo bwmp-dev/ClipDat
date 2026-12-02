@@ -7,7 +7,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING};
 
-use crate::frame::{ComScope, media_foundation};
+use crate::frame::{ComScope, media_foundation, mp4_stream};
 
 const HNS_PER_SEC: f64 = 10_000_000.0;
 const AUDIO_BITRATE: u32 = 96_000;
@@ -16,7 +16,6 @@ const AUDIO_BITRATE: u32 = 96_000;
 const PAYLOAD_SHARE: f64 = 0.92;
 const MIN_VIDEO_BITRATE: f64 = 250_000.0;
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-const AUDIO_STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 
@@ -51,7 +50,8 @@ fn plan(source_width: u32, source_height: u32, source_fps: u32, video_bitrate: f
     }
 }
 
-/// Writes `[start, end)` of `source` to `destination`, aiming to stay under `max_bytes`.
+/// Writes `[start, end)` of `source` to `destination`, aiming to stay under `max_bytes`, with the
+/// the audio track at `audio_track` (see [`crate::trim::ClipInfo::audio_indices`]) or none.
 /// Reports progress from 0 to 1. Returns the size written.
 pub fn export(
     source: &Path,
@@ -59,6 +59,7 @@ pub fn export(
     start: f64,
     end: f64,
     max_bytes: u64,
+    audio_track: Option<u32>,
     mut progress: impl FnMut(f32),
 ) -> Result<u64> {
     if end <= start {
@@ -71,9 +72,15 @@ pub fn export(
     for attempt in 0..3 {
         let audio_bits = AUDIO_BITRATE as f64;
         let video_bitrate = (budget * 8.0 / (end - start) - audio_bits).max(MIN_VIDEO_BITRATE);
-        encode(source, destination, start, end, video_bitrate, &mut |p| {
-            progress((attempt as f32 + p) / (attempt as f32 + 1.0))
-        })?;
+        encode(
+            source,
+            destination,
+            start,
+            end,
+            video_bitrate,
+            audio_track,
+            &mut |p| progress((attempt as f32 + p) / (attempt as f32 + 1.0)),
+        )?;
         let written = std::fs::metadata(destination)?.len();
         if written <= max_bytes {
             progress(1.0);
@@ -94,6 +101,7 @@ fn encode(
     start: f64,
     end: f64,
     video_bitrate: f64,
+    audio_track: Option<u32>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
     unsafe {
@@ -106,7 +114,11 @@ fn encode(
             .with_context(|| format!("opening {}", source.display()))?;
         reader.SetStreamSelection(ALL_STREAMS, false)?;
         reader.SetStreamSelection(VIDEO_STREAM, true)?;
-        let has_audio = reader.SetStreamSelection(AUDIO_STREAM, true).is_ok();
+        let stream_count = stream_count(&reader);
+        let audio_stream = audio_track
+            .and_then(|track| mp4_stream(stream_count, track))
+            .filter(|&stream| reader.SetStreamSelection(stream, true).is_ok());
+        let has_audio = audio_stream.is_some();
 
         let native = reader.GetNativeMediaType(VIDEO_STREAM, 0)?;
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
@@ -138,7 +150,9 @@ fn encode(
             audio_in.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             audio_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
             audio_in.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
-            reader.SetCurrentMediaType(AUDIO_STREAM, None, &audio_in)?;
+            if let Some(stream) = audio_stream {
+                reader.SetCurrentMediaType(stream, None, &audio_in)?;
+            }
         }
 
         let mut writer_attributes = None;
@@ -251,6 +265,14 @@ fn encode(
         writer.Finalize().context("finishing the file")?;
     }
     Ok(())
+}
+
+fn stream_count(reader: &IMFSourceReader) -> u32 {
+    let mut count = 0;
+    while unsafe { reader.GetNativeMediaType(count, 0) }.is_ok() {
+        count += 1;
+    }
+    count
 }
 
 /// The reader's actual index of its first video stream, to tell video samples from audio.

@@ -253,8 +253,18 @@ fn wide(path: &Path, terminators: usize) -> Vec<u16> {
         .collect()
 }
 
-/// Moves the clip to the Recycle Bin, so a mistaken delete can be undone.
+/// Moves the clip, and any muted audio saved for it, to the Recycle Bin, so a mistaken delete
+/// can be undone.
 pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
+    recycle(path)?;
+    let muted = protocol::muted_audio_path(path);
+    if muted.exists() {
+        recycle(&muted)?;
+    }
+    set_favorite(path, false)
+}
+
+fn recycle(path: &Path) -> io::Result<()> {
     // pFrom is a list of paths ending with an empty string, hence two terminators.
     let from = wide(path, 2);
     let mut operation = SHFILEOPSTRUCTW {
@@ -270,7 +280,7 @@ pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
             "Windows couldn't move it to the Recycle Bin (error {result:#x})"
         )));
     }
-    set_favorite(path, false)
+    Ok(())
 }
 
 /// Renames the clip in place, keeping the `.mp4` extension; returns the new path.
@@ -310,6 +320,10 @@ pub fn rename(path: &Path, new_name: &str) -> io::Result<PathBuf> {
         ));
     }
     fs::rename(path, &target)?;
+    let muted = protocol::muted_audio_path(path);
+    if muted.exists() {
+        fs::rename(&muted, protocol::muted_audio_path(&target))?;
+    }
     // A favorite stays a favorite under its new name.
     if let (Some(dir), Some(old), Some(new)) = (path.parent(), path.file_name(), target.file_name())
     {

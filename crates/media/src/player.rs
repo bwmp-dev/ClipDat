@@ -22,7 +22,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{BSTR, Interface, implement};
 
-use crate::frame::{ComScope, Frame, media_foundation};
+use crate::frame::{ComScope, Frame, media_foundation, mp4_stream};
 
 /// How often position and play state are reported while nothing else changes.
 const STATUS_INTERVAL: Duration = Duration::from_millis(250);
@@ -53,12 +53,18 @@ pub struct Player {
 
 impl Player {
     /// Opens `path` paused; frames are scaled to at most `max_width` pixels wide.
-    pub fn open(path: PathBuf, max_width: u32, events: SyncSender<PlayerEvent>) -> Result<Self> {
+    /// `audio_tracks` are the file's audio track positions, from `ClipInfo::audio_indices`.
+    pub fn open(
+        path: PathBuf,
+        max_width: u32,
+        audio_tracks: Vec<u32>,
+        events: SyncSender<PlayerEvent>,
+    ) -> Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("player".into())
             .spawn(move || {
-                if let Err(e) = run(&path, max_width, &receiver, &events) {
+                if let Err(e) = run(&path, max_width, &audio_tracks, &receiver, &events) {
                     let _ = events.send(PlayerEvent::Error(format!("{e:#}")));
                 }
             })?;
@@ -79,6 +85,28 @@ impl Player {
     pub fn seek(&self, seconds: f64) {
         let _ = self.commands.send(Command::Seek(seconds));
     }
+}
+
+/// Plays the first of `audio_tracks` (file positions, see `ClipInfo::audio_indices`). Media
+/// Foundation would otherwise play the file's last audio track (see [`mp4_stream`]), which in a
+/// ClipDat clip with separate tracks is the microphone alone.
+fn select_first_audio(engine: &IMFMediaEngine, audio_tracks: &[u32]) -> Result<()> {
+    let Some(&first) = audio_tracks.first() else {
+        return Ok(());
+    };
+    unsafe {
+        let engine: IMFMediaEngineEx = engine.cast()?;
+        let stream_count = engine.GetNumberOfStreams()?;
+        for &track in audio_tracks {
+            if let Some(stream) = mp4_stream(stream_count, track) {
+                engine.SetStreamSelection(stream, track == first)?;
+            }
+        }
+        engine
+            .ApplyStreamSelections()
+            .context("choosing the audio track")?;
+    }
+    Ok(())
 }
 
 impl Drop for Player {
@@ -122,6 +150,7 @@ struct Target {
 fn run(
     path: &Path,
     max_width: u32,
+    audio_tracks: &[u32],
     commands: &Receiver<Command>,
     events: &SyncSender<PlayerEvent>,
 ) -> Result<()> {
@@ -184,6 +213,7 @@ fn run(
         }
         if target.is_none() && loaded.load(Ordering::Acquire) {
             target = Some(create_target(&device, &engine, max_width)?);
+            select_first_audio(&engine, audio_tracks)?;
         }
         if let Some(target) = &target {
             // S_FALSE (no new frame) is also a success, so new frames are told apart by time.

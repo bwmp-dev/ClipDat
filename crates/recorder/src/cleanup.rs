@@ -52,6 +52,15 @@ pub fn run(dir: &Path, max_gb: Option<u32>, max_days: Option<u32>) -> Result<Vec
         match fs::remove_file(&clip.path) {
             Ok(()) => {
                 log(&format!("cleanup: deleted {}", clip.name));
+                let muted = protocol::muted_audio_path(&clip.path);
+                if let Err(e) = fs::remove_file(&muted)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    log(&format!(
+                        "cleanup: couldn't delete the muted audio of {}: {e}",
+                        clip.name
+                    ));
+                }
                 deleted.push(clip.path.clone());
             }
             Err(e) => log(&format!("cleanup: couldn't delete {}: {e}", clip.name)),
